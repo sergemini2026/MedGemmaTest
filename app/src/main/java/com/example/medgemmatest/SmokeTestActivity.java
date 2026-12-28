@@ -24,8 +24,11 @@ import java.io.FileOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,8 +47,8 @@ public class SmokeTestActivity extends AppCompatActivity {
     private final AtomicBoolean isBusy = new AtomicBoolean(false);
     private volatile boolean allFilesPromptShown = false;
 
-    private volatile AutoCloseable engineRef;
-    private volatile AutoCloseable conversationRef;
+    private volatile Object engineObj;
+    private volatile Object conversationObj;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -76,6 +79,7 @@ public class SmokeTestActivity extends AppCompatActivity {
         if (!initialFile.canRead()) {
             openManageAllFilesAccessIfNeeded(false);
         }
+        setControlsEnabled(false);
     }
 
     @Override
@@ -280,7 +284,7 @@ public class SmokeTestActivity extends AppCompatActivity {
         final String modelPath = currentModelPath();
         final String backendName = selectedBackendName();
         setControlsEnabled(true);
-        appendLog("Старт диагностики Init Engine: path=" + modelPath + ", backend=" + backendName);
+        appendLog("Старт Init Engine: path=" + modelPath + ", backend=" + backendName);
 
         workerExecutor.execute(() -> {
             try {
@@ -296,20 +300,35 @@ public class SmokeTestActivity extends AppCompatActivity {
                     return;
                 }
 
+                File cacheDir = new File(getCacheDir(), "litertlm");
+                if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                    cacheDir = getCacheDir();
+                }
+
                 long t0 = SystemClock.elapsedRealtime();
-                dumpClassSummary("com.google.ai.edge.litertlm.Backend");
-                dumpClassSummary("com.google.ai.edge.litertlm.EngineConfig");
-                dumpClassSummary("com.google.ai.edge.litertlm.Engine");
-                dumpClassSummary("com.google.ai.edge.litertlm.ConversationConfig");
-                dumpClassSummary("com.google.ai.edge.litertlm.Message");
-                long elapsedMs = SystemClock.elapsedRealtime() - t0;
-                appendLog(
-                        "Диагностика API 0.10.0 завершена за " + elapsedMs
-                                + " мс. Ожидаем точные сигнатуры из лога GitHub Actions для привязки Engine."
+                Object backend = resolveBackend(backendName);
+                Object engineConfig = buildEngineConfig(modelPath, backend, cacheDir.getAbsolutePath());
+
+                Class<?> engineClazz = Class.forName("com.google.ai.edge.litertlm.Engine");
+                Constructor<?> engineCtor = engineClazz.getConstructor(
+                        Class.forName("com.google.ai.edge.litertlm.EngineConfig")
                 );
+                Object newEngine = engineCtor.newInstance(engineConfig);
+
+                Method initMethod = engineClazz.getMethod("initialize");
+                initMethod.invoke(newEngine);
+
+                Object convConfig = buildConversationConfig();
+                Object newConversation = createConversation(engineClazz, newEngine, convConfig);
+
+                long elapsedMs = SystemClock.elapsedRealtime() - t0;
+                engineObj = newEngine;
+                conversationObj = newConversation;
+                appendLog("Engine инициализирован за " + elapsedMs + " мс (backend=" + backendName + ").");
             } catch (Throwable t) {
+                Throwable root = unwrap(t);
                 closeResourcesInternal();
-                appendLog("ОШИБКА Init Engine: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                appendLog("ОШИБКА Init Engine: " + root.getClass().getSimpleName() + ": " + root.getMessage());
             } finally {
                 isBusy.set(false);
                 runOnUiThread(() -> setControlsEnabled(false));
@@ -317,41 +336,106 @@ public class SmokeTestActivity extends AppCompatActivity {
         });
     }
 
-    private void dumpClassSummary(String className) {
-        try {
-            Class<?> clazz = Class.forName(className);
-            List<String> fields = new ArrayList<>();
-            for (Field f : clazz.getDeclaredFields()) {
-                fields.add(f.getType().getSimpleName() + " " + f.getName());
+    private Object resolveBackend(String backendName) throws Exception {
+        Class<?> backendClazz = Class.forName("com.google.ai.edge.litertlm.Backend");
+        String target = backendName.toUpperCase();
+
+        for (Class<?> nested : backendClazz.getDeclaredClasses()) {
+            if (nested.getSimpleName().equalsIgnoreCase(target)) {
+                Field instanceField = findInstanceField(nested);
+                if (instanceField != null) {
+                    return instanceField.get(null);
+                }
+                Constructor<?> ctor = nested.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                return ctor.newInstance();
             }
-            List<String> ctors = new ArrayList<>();
-            for (Constructor<?> c : clazz.getDeclaredConstructors()) {
-                ctors.add(formatParams(c.getParameterTypes()));
-            }
-            List<String> methods = new ArrayList<>();
-            for (Method m : clazz.getDeclaredMethods()) {
-                methods.add(m.getName() + "(" + formatParams(m.getParameterTypes()) + ")");
-            }
-            appendLog(
-                    clazz.getSimpleName()
-                            + " | fields=" + fields
-                            + " | ctors=" + ctors
-                            + " | methods=" + methods
-            );
-        } catch (Throwable t) {
-            appendLog(className + " -> недоступен: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
+
+        for (Field f : backendClazz.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) && f.getName().equalsIgnoreCase(target)) {
+                f.setAccessible(true);
+                return f.get(null);
+            }
+        }
+
+        Constructor<?> ctor = backendClazz.getDeclaredConstructor(
+                String.class,
+                String.class,
+                Class.forName("kotlin.jvm.internal.DefaultConstructorMarker")
+        );
+        ctor.setAccessible(true);
+        return ctor.newInstance(target, null, null);
     }
 
-    private String formatParams(Class<?>[] params) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < params.length; i++) {
-            if (i > 0) {
-                sb.append(", ");
+    private Field findInstanceField(Class<?> clazz) {
+        for (Field f : clazz.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) && f.getName().equals("INSTANCE")) {
+                f.setAccessible(true);
+                return f;
             }
-            sb.append(params[i].getSimpleName());
         }
-        return sb.toString();
+        return null;
+    }
+
+    private Object buildEngineConfig(String modelPath, Object backend, String cacheDir) throws Exception {
+        Class<?> cfgClazz = Class.forName("com.google.ai.edge.litertlm.EngineConfig");
+        Constructor<?> ctor = cfgClazz.getConstructor(
+                String.class,
+                Class.forName("com.google.ai.edge.litertlm.Backend"),
+                Class.forName("com.google.ai.edge.litertlm.Backend"),
+                Class.forName("com.google.ai.edge.litertlm.Backend"),
+                Integer.class,
+                String.class
+        );
+        return ctor.newInstance(modelPath, backend, null, null, null, cacheDir);
+    }
+
+    private Object buildConversationConfig() throws Exception {
+        Class<?> convCfgClazz = Class.forName("com.google.ai.edge.litertlm.ConversationConfig");
+        for (Constructor<?> ctor : convCfgClazz.getDeclaredConstructors()) {
+            if (ctor.getParameterCount() == 0) {
+                ctor.setAccessible(true);
+                return ctor.newInstance();
+            }
+        }
+        for (Method m : convCfgClazz.getDeclaredMethods()) {
+            if (m.getName().startsWith("copy$default") && Modifier.isStatic(m.getModifiers())) {
+                Class<?>[] p = m.getParameterTypes();
+                Object[] args = new Object[p.length];
+                args[0] = null;
+                args[1] = false;
+                args[2] = Collections.emptyList();
+                args[3] = Collections.emptyList();
+                args[4] = null;
+                args[5] = null;
+                args[6] = Collections.emptyList();
+                int maskIdx = p.length - 2;
+                int markerIdx = p.length - 1;
+                if (maskIdx >= 0 && p[maskIdx] == int.class) {
+                    args[maskIdx] = -1;
+                }
+                if (markerIdx >= 0) {
+                    args[markerIdx] = null;
+                }
+                m.setAccessible(true);
+                return m.invoke(null, args);
+            }
+        }
+        throw new IllegalStateException("Не найден способ создать ConversationConfig");
+    }
+
+    private Object createConversation(Class<?> engineClazz, Object engine, Object convConfig) throws Exception {
+        try {
+            Method m = engineClazz.getMethod(
+                    "createConversation",
+                    Class.forName("com.google.ai.edge.litertlm.ConversationConfig")
+            );
+            return m.invoke(engine, convConfig);
+        } catch (NoSuchMethodException ignored) {
+            Method m = engineClazz.getMethod("createConversation");
+            return m.invoke(engine);
+        }
     }
 
     private void startSmokePrompt() {
@@ -359,17 +443,67 @@ public class SmokeTestActivity extends AppCompatActivity {
             appendLog("Операция уже выполняется, дождитесь завершения.");
             return;
         }
-        if (conversationRef == null) {
-            appendLog(
-                    "Smoke-запрос \"" + SMOKE_PROMPT
-                            + "\" отложен: сначала привяжите сигнатуры Engine/Conversation из лога javap."
-            );
+        final Object activeConversation = conversationObj;
+        if (activeConversation == null) {
+            appendLog("ОШИБКА: Conversation не инициализирован. Сначала нажмите Init Engine.");
             isBusy.set(false);
             runOnUiThread(() -> setControlsEnabled(false));
             return;
         }
-        isBusy.set(false);
-        runOnUiThread(() -> setControlsEnabled(false));
+
+        setControlsEnabled(true);
+        appendLog("Отправка smoke-запроса: \"" + SMOKE_PROMPT + "\"");
+
+        workerExecutor.execute(() -> {
+            try {
+                long t0 = SystemClock.elapsedRealtime();
+                Object message = buildUserMessage(SMOKE_PROMPT);
+                Method sendMethod = findSendMessageMethod(activeConversation.getClass(), message.getClass());
+                Object response = sendMethod.invoke(activeConversation, message);
+                long elapsedMs = SystemClock.elapsedRealtime() - t0;
+                appendLog("Ответ (" + elapsedMs + " мс): " + response);
+            } catch (Throwable t) {
+                Throwable root = unwrap(t);
+                appendLog("ОШИБКА smoke-теста: " + root.getClass().getSimpleName() + ": " + root.getMessage());
+            } finally {
+                isBusy.set(false);
+                runOnUiThread(() -> setControlsEnabled(false));
+            }
+        });
+    }
+
+    private Object buildUserMessage(String text) throws Exception {
+        Class<?> msgClazz = Class.forName("com.google.ai.edge.litertlm.Message");
+        for (Method m : msgClazz.getDeclaredMethods()) {
+            if (Modifier.isStatic(m.getModifiers())
+                    && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0] == String.class) {
+                m.setAccessible(true);
+                return m.invoke(null, text);
+            }
+        }
+        Class<?> companionClazz = Class.forName("com.google.ai.edge.litertlm.Message$Companion");
+        Field compField = msgClazz.getDeclaredField("Companion");
+        compField.setAccessible(true);
+        Object companion = compField.get(null);
+        for (Method m : companionClazz.getDeclaredMethods()) {
+            if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class) {
+                m.setAccessible(true);
+                return m.invoke(companion, text);
+            }
+        }
+        throw new IllegalStateException("Не найден фабричный метод Message для String");
+    }
+
+    private Method findSendMessageMethod(Class<?> convClazz, Class<?> msgClazz) throws Exception {
+        for (Method m : convClazz.getMethods()) {
+            if (m.getName().equals("sendMessage") && m.getParameterCount() == 1) {
+                if (m.getParameterTypes()[0].isAssignableFrom(msgClazz)) {
+                    return m;
+                }
+            }
+        }
+        throw new NoSuchMethodException("sendMessage(" + msgClazz.getSimpleName() + ") не найден");
     }
 
     private void closeResourcesAsync(boolean updateUi) {
@@ -396,27 +530,40 @@ public class SmokeTestActivity extends AppCompatActivity {
     }
 
     private void closeResourcesInternal() {
-        AutoCloseable conv = conversationRef;
-        conversationRef = null;
+        Object conv = conversationObj;
+        conversationObj = null;
         closeQuietly(conv);
 
-        AutoCloseable eng = engineRef;
-        engineRef = null;
+        Object eng = engineObj;
+        engineObj = null;
         closeQuietly(eng);
     }
 
-    private void closeQuietly(AutoCloseable closeable) {
-        if (closeable == null) {
+    private void closeQuietly(Object target) {
+        if (target == null) {
             return;
         }
         try {
-            closeable.close();
+            if (target instanceof AutoCloseable) {
+                ((AutoCloseable) target).close();
+            } else {
+                Method m = target.getClass().getMethod("close");
+                m.invoke(target);
+            }
         } catch (Throwable ignored) {
         }
     }
 
+    private Throwable unwrap(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null && cur != cur.getCause()) {
+            cur = cur.getCause();
+        }
+        return cur;
+    }
+
     private void setControlsEnabled(boolean busy) {
-        boolean hasEngine = engineRef != null && conversationRef != null;
+        boolean hasEngine = engineObj != null && conversationObj != null;
         binding.btnCheckFile.setEnabled(!busy);
         binding.btnCopyPrivate.setEnabled(!busy);
         binding.btnInitEngine.setEnabled(!busy);
