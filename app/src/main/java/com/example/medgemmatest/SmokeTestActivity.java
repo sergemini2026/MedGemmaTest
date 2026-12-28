@@ -26,9 +26,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class SmokeTestActivity extends AppCompatActivity {
 
     private static final String DEFAULT_MODEL_PATH =
-            "/storage/emulated/0/MedGemmaTest/medgemma-2-e4b-it.litertlm";
+            "/storage/emulated/0/MedGemmaTest/medgemma-4-e2b-test.litertlm";
     private static final String SMOKE_PROMPT = "Reply with one word: OK";
     private static final int COPY_BUFFER_BYTES = 1024 * 1024;
     private static final int REQUEST_STORAGE_CODE = 1001;
@@ -325,6 +326,7 @@ public class SmokeTestActivity extends AppCompatActivity {
                 engineObj = newEngine;
                 conversationObj = newConversation;
                 appendLog("Engine инициализирован за " + elapsedMs + " мс (backend=" + backendName + ").");
+                dumpConversationMethods(newConversation);
             } catch (Throwable t) {
                 Throwable root = unwrap(t);
                 closeResourcesInternal();
@@ -438,6 +440,35 @@ public class SmokeTestActivity extends AppCompatActivity {
         }
     }
 
+    private void dumpConversationMethods(Object conversation) {
+        if (conversation == null) {
+            return;
+        }
+        Class<?> clazz = conversation.getClass();
+        Method[] methods = clazz.getMethods();
+        Arrays.sort(methods, Comparator.comparing(Method::getName)
+                .thenComparingInt(Method::getParameterCount));
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Методы сессии (").append(clazz.getName()).append("):\n");
+        for (Method m : methods) {
+            if (m.getDeclaringClass() == Object.class) {
+                continue;
+            }
+            sb.append("  - ").append(m.getReturnType().getSimpleName())
+                    .append(" ").append(m.getName()).append("(");
+            Class<?>[] params = m.getParameterTypes();
+            for (int i = 0; i < params.length; i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                sb.append(params[i].getSimpleName());
+            }
+            sb.append(")\n");
+        }
+        appendLog(sb.toString().trim());
+    }
+
     private void startSmokePrompt() {
         if (!isBusy.compareAndSet(false, true)) {
             appendLog("Операция уже выполняется, дождитесь завершения.");
@@ -457,14 +488,13 @@ public class SmokeTestActivity extends AppCompatActivity {
         workerExecutor.execute(() -> {
             try {
                 long t0 = SystemClock.elapsedRealtime();
-                Object message = buildUserMessage(SMOKE_PROMPT);
-                Method sendMethod = findSendMessageMethod(activeConversation.getClass(), message.getClass());
-                Object response = sendMethod.invoke(activeConversation, message);
+                Object response = invokeSendMessageSafely(activeConversation, SMOKE_PROMPT);
                 long elapsedMs = SystemClock.elapsedRealtime() - t0;
                 appendLog("Ответ (" + elapsedMs + " мс): " + response);
             } catch (Throwable t) {
                 Throwable root = unwrap(t);
                 appendLog("ОШИБКА smoke-теста: " + root.getClass().getSimpleName() + ": " + root.getMessage());
+                dumpConversationMethods(activeConversation);
             } finally {
                 isBusy.set(false);
                 runOnUiThread(() -> setControlsEnabled(false));
@@ -472,38 +502,117 @@ public class SmokeTestActivity extends AppCompatActivity {
         });
     }
 
-    private Object buildUserMessage(String text) throws Exception {
-        Class<?> msgClazz = Class.forName("com.google.ai.edge.litertlm.Message");
-        for (Method m : msgClazz.getDeclaredMethods()) {
-            if (Modifier.isStatic(m.getModifiers())
-                    && m.getParameterCount() == 1
-                    && m.getParameterTypes()[0] == String.class) {
-                m.setAccessible(true);
-                return m.invoke(null, text);
-            }
-        }
-        Class<?> companionClazz = Class.forName("com.google.ai.edge.litertlm.Message$Companion");
-        Field compField = msgClazz.getDeclaredField("Companion");
-        compField.setAccessible(true);
-        Object companion = compField.get(null);
-        for (Method m : companionClazz.getDeclaredMethods()) {
-            if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class) {
-                m.setAccessible(true);
-                return m.invoke(companion, text);
-            }
-        }
-        throw new IllegalStateException("Не найден фабричный метод Message для String");
-    }
+    private Object invokeSendMessageSafely(Object conversation, String prompt) throws Exception {
+        Class<?> convClazz = conversation.getClass();
+        Object builtMessage = tryBuildUserMessage(prompt);
 
-    private Method findSendMessageMethod(Class<?> convClazz, Class<?> msgClazz) throws Exception {
-        for (Method m : convClazz.getMethods()) {
-            if (m.getName().equals("sendMessage") && m.getParameterCount() == 1) {
-                if (m.getParameterTypes()[0].isAssignableFrom(msgClazz)) {
-                    return m;
+        Method[] methods = convClazz.getMethods();
+        Arrays.sort(methods, Comparator.comparing(Method::getName)
+                .thenComparingInt(Method::getParameterCount));
+
+        // 1. Точное совпадение sendMessage(Message)
+        if (builtMessage != null) {
+            for (Method m : methods) {
+                if (m.getName().equals("sendMessage") && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0].isAssignableFrom(builtMessage.getClass())) {
+                    m.setAccessible(true);
+                    appendLog("Вызов: " + describeMethod(m));
+                    return m.invoke(conversation, builtMessage);
                 }
             }
         }
-        throw new NoSuchMethodException("sendMessage(" + msgClazz.getSimpleName() + ") не найден");
+
+        // 2. Совместимые одноаргументные перегрузки sendMessage
+        for (Method m : methods) {
+            if (!m.getName().equals("sendMessage") || m.getParameterCount() != 1) {
+                continue;
+            }
+            Class<?> paramType = m.getParameterTypes()[0];
+            if (paramType == String.class || paramType == CharSequence.class) {
+                m.setAccessible(true);
+                appendLog("Вызов: " + describeMethod(m));
+                return m.invoke(conversation, prompt);
+            }
+            if (List.class.isAssignableFrom(paramType) && builtMessage != null) {
+                m.setAccessible(true);
+                appendLog("Вызов: " + describeMethod(m) + " с [Message]");
+                return m.invoke(conversation, Collections.singletonList(builtMessage));
+            }
+        }
+
+        // 3. Альтернативные имена методов отправки сообщения (String / Message)
+        String[] fallbackNames = {"generateResponse", "sendMessageBlocking", "send"};
+        for (String name : fallbackNames) {
+            for (Method m : methods) {
+                if (!m.getName().equals(name) || m.getParameterCount() != 1) {
+                    continue;
+                }
+                Class<?> paramType = m.getParameterTypes()[0];
+                if (paramType == String.class || paramType == CharSequence.class) {
+                    m.setAccessible(true);
+                    appendLog("Вызов фолбэка: " + describeMethod(m));
+                    return m.invoke(conversation, prompt);
+                }
+                if (builtMessage != null && paramType.isAssignableFrom(builtMessage.getClass())) {
+                    m.setAccessible(true);
+                    appendLog("Вызов фолбэка: " + describeMethod(m));
+                    return m.invoke(conversation, builtMessage);
+                }
+            }
+        }
+
+        throw new NoSuchMethodException(
+                "Подходящий метод отправки сообщения не найден в " + convClazz.getName()
+        );
+    }
+
+    private String describeMethod(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(m.getName()).append("(");
+        Class<?>[] params = m.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(params[i].getSimpleName());
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    private Object tryBuildUserMessage(String text) {
+        try {
+            Class<?> msgClazz = Class.forName("com.google.ai.edge.litertlm.Message");
+            for (Method m : msgClazz.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers())
+                        && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == String.class) {
+                    m.setAccessible(true);
+                    return m.invoke(null, text);
+                }
+            }
+            try {
+                Class<?> companionClazz = Class.forName("com.google.ai.edge.litertlm.Message$Companion");
+                Field compField = msgClazz.getDeclaredField("Companion");
+                compField.setAccessible(true);
+                Object companion = compField.get(null);
+                for (Method m : companionClazz.getDeclaredMethods()) {
+                    if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class) {
+                        m.setAccessible(true);
+                        return m.invoke(companion, text);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            for (Constructor<?> ctor : msgClazz.getDeclaredConstructors()) {
+                if (ctor.getParameterCount() == 1 && ctor.getParameterTypes()[0] == String.class) {
+                    ctor.setAccessible(true);
+                    return ctor.newInstance(text);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private void closeResourcesAsync(boolean updateUi) {
