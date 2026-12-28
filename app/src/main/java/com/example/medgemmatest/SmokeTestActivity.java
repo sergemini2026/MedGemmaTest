@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -490,7 +491,7 @@ public class SmokeTestActivity extends AppCompatActivity {
                 long t0 = SystemClock.elapsedRealtime();
                 Object response = invokeSendMessageSafely(activeConversation, SMOKE_PROMPT);
                 long elapsedMs = SystemClock.elapsedRealtime() - t0;
-                appendLog("Ответ (" + elapsedMs + " мс): " + response);
+                appendLog("Ответ (" + elapsedMs + " мс): " + formatResponse(response));
             } catch (Throwable t) {
                 Throwable root = unwrap(t);
                 appendLog("ОШИБКА smoke-теста: " + root.getClass().getSimpleName() + ": " + root.getMessage());
@@ -505,12 +506,35 @@ public class SmokeTestActivity extends AppCompatActivity {
     private Object invokeSendMessageSafely(Object conversation, String prompt) throws Exception {
         Class<?> convClazz = conversation.getClass();
         Object builtMessage = tryBuildUserMessage(prompt);
+        Map<?, ?> emptyMap = Collections.emptyMap();
 
         Method[] methods = convClazz.getMethods();
         Arrays.sort(methods, Comparator.comparing(Method::getName)
                 .thenComparingInt(Method::getParameterCount));
 
-        // 1. Точное совпадение sendMessage(Message)
+        // 1. Актуальный 2-аргументный API LiteRT-LM: sendMessage(String/Message/Contents, Map)
+        for (Method m : methods) {
+            if (!m.getName().equals("sendMessage") || m.getParameterCount() != 2) {
+                continue;
+            }
+            Class<?> p0 = m.getParameterTypes()[0];
+            Class<?> p1 = m.getParameterTypes()[1];
+            if (!Map.class.isAssignableFrom(p1)) {
+                continue;
+            }
+            if (p0 == String.class || p0 == CharSequence.class) {
+                m.setAccessible(true);
+                appendLog("Вызов: " + describeMethod(m));
+                return m.invoke(conversation, prompt, emptyMap);
+            }
+            if (builtMessage != null && p0.isAssignableFrom(builtMessage.getClass())) {
+                m.setAccessible(true);
+                appendLog("Вызов: " + describeMethod(m));
+                return m.invoke(conversation, builtMessage, emptyMap);
+            }
+        }
+
+        // 2. Совместимость с 1-аргументными перегрузками sendMessage
         if (builtMessage != null) {
             for (Method m : methods) {
                 if (m.getName().equals("sendMessage") && m.getParameterCount() == 1
@@ -521,8 +545,6 @@ public class SmokeTestActivity extends AppCompatActivity {
                 }
             }
         }
-
-        // 2. Совместимые одноаргументные перегрузки sendMessage
         for (Method m : methods) {
             if (!m.getName().equals("sendMessage") || m.getParameterCount() != 1) {
                 continue;
@@ -540,23 +562,36 @@ public class SmokeTestActivity extends AppCompatActivity {
             }
         }
 
-        // 3. Альтернативные имена методов отправки сообщения (String / Message)
+        // 3. Альтернативные имена методов отправки сообщения
         String[] fallbackNames = {"generateResponse", "sendMessageBlocking", "send"};
         for (String name : fallbackNames) {
             for (Method m : methods) {
-                if (!m.getName().equals(name) || m.getParameterCount() != 1) {
+                if (!m.getName().equals(name)) {
                     continue;
                 }
-                Class<?> paramType = m.getParameterTypes()[0];
-                if (paramType == String.class || paramType == CharSequence.class) {
-                    m.setAccessible(true);
-                    appendLog("Вызов фолбэка: " + describeMethod(m));
-                    return m.invoke(conversation, prompt);
-                }
-                if (builtMessage != null && paramType.isAssignableFrom(builtMessage.getClass())) {
-                    m.setAccessible(true);
-                    appendLog("Вызов фолбэка: " + describeMethod(m));
-                    return m.invoke(conversation, builtMessage);
+                Class<?>[] params = m.getParameterTypes();
+                if (params.length == 2 && Map.class.isAssignableFrom(params[1])) {
+                    if (params[0] == String.class || params[0] == CharSequence.class) {
+                        m.setAccessible(true);
+                        appendLog("Вызов фолбэка: " + describeMethod(m));
+                        return m.invoke(conversation, prompt, emptyMap);
+                    }
+                    if (builtMessage != null && params[0].isAssignableFrom(builtMessage.getClass())) {
+                        m.setAccessible(true);
+                        appendLog("Вызов фолбэка: " + describeMethod(m));
+                        return m.invoke(conversation, builtMessage, emptyMap);
+                    }
+                } else if (params.length == 1) {
+                    if (params[0] == String.class || params[0] == CharSequence.class) {
+                        m.setAccessible(true);
+                        appendLog("Вызов фолбэка: " + describeMethod(m));
+                        return m.invoke(conversation, prompt);
+                    }
+                    if (builtMessage != null && params[0].isAssignableFrom(builtMessage.getClass())) {
+                        m.setAccessible(true);
+                        appendLog("Вызов фолбэка: " + describeMethod(m));
+                        return m.invoke(conversation, builtMessage);
+                    }
                 }
             }
         }
@@ -564,6 +599,21 @@ public class SmokeTestActivity extends AppCompatActivity {
         throw new NoSuchMethodException(
                 "Подходящий метод отправки сообщения не найден в " + convClazz.getName()
         );
+    }
+
+    private String formatResponse(Object response) {
+        if (response == null) {
+            return "null";
+        }
+        try {
+            Method getText = response.getClass().getMethod("getText");
+            Object text = getText.invoke(response);
+            if (text != null) {
+                return String.valueOf(text);
+            }
+        } catch (Throwable ignored) {
+        }
+        return String.valueOf(response);
     }
 
     private String describeMethod(Method m) {
