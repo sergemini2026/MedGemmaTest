@@ -28,7 +28,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:inputType="text"
-            android:text="/storage/emulated/0/MedGemmaTest/medgemma-2-e4b-it.litertlm"
+            android:text="/storage/emulated/0/MedGemmaTest/medgemma-4-e2b-test.litertlm"
             android:textSize="13sp"
             android:layout_marginBottom="8dp" />
 
