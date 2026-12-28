@@ -12,15 +12,14 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import com.example.medgemmatest.databinding.ActivitySmokeTestBinding;
-import com.google.ai.edge.litertlm.Backend;
-import com.google.ai.edge.litertlm.Conversation;
-import com.google.ai.edge.litertlm.Engine;
-import com.google.ai.edge.litertlm.EngineConfig;
-import com.google.ai.edge.litertlm.Message;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -39,8 +38,8 @@ public class SmokeTestActivity extends AppCompatActivity {
     private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isBusy = new AtomicBoolean(false);
 
-    private volatile Engine engine;
-    private volatile Conversation conversation;
+    private volatile AutoCloseable engineRef;
+    private volatile AutoCloseable conversationRef;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -48,7 +47,8 @@ public class SmokeTestActivity extends AppCompatActivity {
         binding = ActivitySmokeTestBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
-        if (binding.etModelPath.getText() == null || binding.etModelPath.getText().toString().trim().isEmpty()) {
+        if (binding.etModelPath.getText() == null
+                || binding.etModelPath.getText().toString().trim().isEmpty()) {
             binding.etModelPath.setText(DEFAULT_MODEL_PATH);
         }
 
@@ -87,12 +87,20 @@ public class SmokeTestActivity extends AppCompatActivity {
             }
         }
         if (!needed.isEmpty()) {
-            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQUEST_STORAGE_CODE);
+            ActivityCompat.requestPermissions(
+                    this,
+                    needed.toArray(new String[0]),
+                    REQUEST_STORAGE_CODE
+            );
         }
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+    public void onRequestPermissionsResult(
+            int requestCode,
+            @NonNull String[] permissions,
+            @NonNull int[] grantResults
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQUEST_STORAGE_CODE) {
             boolean granted = grantResults.length > 0;
@@ -115,8 +123,8 @@ public class SmokeTestActivity extends AppCompatActivity {
         return raw.isEmpty() ? DEFAULT_MODEL_PATH : raw;
     }
 
-    private Backend selectedBackend() {
-        return binding.rbGpu.isChecked() ? Backend.GPU() : Backend.CPU();
+    private String selectedBackendName() {
+        return binding.rbGpu.isChecked() ? "GPU" : "CPU";
     }
 
     private File inspectModelFile() {
@@ -126,7 +134,13 @@ public class SmokeTestActivity extends AppCompatActivity {
         boolean isFile = file.isFile();
         boolean canRead = file.canRead();
         long length = (exists && isFile) ? file.length() : -1L;
-        appendLog("Файл: " + path + " | exists=" + exists + " | isFile=" + isFile + " | canRead=" + canRead + " | bytes=" + length);
+        appendLog(
+                "Файл: " + path
+                        + " | exists=" + exists
+                        + " | isFile=" + isFile
+                        + " | canRead=" + canRead
+                        + " | bytes=" + length
+        );
         return file;
     }
 
@@ -143,10 +157,14 @@ public class SmokeTestActivity extends AppCompatActivity {
             try {
                 File srcFile = new File(sourcePath);
                 if (!srcFile.exists() || !srcFile.isFile() || !srcFile.canRead()) {
-                    appendLog("ОШИБКА копирования: исходный файл недоступен для чтения (canRead=" + srcFile.canRead() + ").");
+                    appendLog(
+                            "ОШИБКА копирования: исходный файл недоступен для чтения (canRead="
+                                    + srcFile.canRead() + ")."
+                    );
                     return;
                 }
-                File modelsDir = new File(getExternalFilesDir("models"), "");
+                File baseDir = getExternalFilesDir("models");
+                File modelsDir = (baseDir != null) ? baseDir : new File(getFilesDir(), "models");
                 if (!modelsDir.exists() && !modelsDir.mkdirs()) {
                     appendLog("ОШИБКА копирования: не удалось создать каталог моделей.");
                     return;
@@ -167,7 +185,10 @@ public class SmokeTestActivity extends AppCompatActivity {
                 }
 
                 long elapsedMs = SystemClock.elapsedRealtime() - startMs;
-                appendLog("Скопировано " + copiedBytes + " байт за " + elapsedMs + " мс в " + dstFile.getAbsolutePath());
+                appendLog(
+                        "Скопировано " + copiedBytes + " байт за " + elapsedMs
+                                + " мс в " + dstFile.getAbsolutePath()
+                );
                 runOnUiThread(() -> binding.etModelPath.setText(dstFile.getAbsolutePath()));
             } catch (Throwable t) {
                 appendLog("ИСКЛЮЧЕНИЕ при копировании: " + t.getClass().getSimpleName() + ": " + t.getMessage());
@@ -184,9 +205,9 @@ public class SmokeTestActivity extends AppCompatActivity {
             return;
         }
         final String modelPath = currentModelPath();
-        final Backend backend = selectedBackend();
+        final String backendName = selectedBackendName();
         setControlsEnabled(true);
-        appendLog("Старт Init Engine: path=" + modelPath + ", backend=" + backend);
+        appendLog("Старт диагностики Init Engine: path=" + modelPath + ", backend=" + backendName);
 
         workerExecutor.execute(() -> {
             try {
@@ -194,20 +215,24 @@ public class SmokeTestActivity extends AppCompatActivity {
 
                 File file = new File(modelPath);
                 if (!file.exists() || !file.isFile() || !file.canRead()) {
-                    appendLog("ОШИБКА: файл не найден или не читается (exists=" + file.exists() + ", canRead=" + file.canRead() + ").");
+                    appendLog(
+                            "ОШИБКА: файл не найден или не читается (exists="
+                                    + file.exists() + ", canRead=" + file.canRead() + ")."
+                    );
                     return;
                 }
 
                 long t0 = SystemClock.elapsedRealtime();
-                EngineConfig config = new EngineConfig(modelPath, backend);
-                Engine newEngine = new Engine(config);
-                newEngine.initialize();
-                Conversation newConversation = newEngine.createConversation();
-                long initMs = SystemClock.elapsedRealtime() - t0;
-
-                engine = newEngine;
-                conversation = newConversation;
-                appendLog("Engine инициализирован за " + initMs + " мс.");
+                dumpClassSummary("com.google.ai.edge.litertlm.Backend");
+                dumpClassSummary("com.google.ai.edge.litertlm.EngineConfig");
+                dumpClassSummary("com.google.ai.edge.litertlm.Engine");
+                dumpClassSummary("com.google.ai.edge.litertlm.ConversationConfig");
+                dumpClassSummary("com.google.ai.edge.litertlm.Message");
+                long elapsedMs = SystemClock.elapsedRealtime() - t0;
+                appendLog(
+                        "Диагностика API 0.10.0 завершена за " + elapsedMs
+                                + " мс. Ожидаем точные сигнатуры из лога GitHub Actions для привязки Engine."
+                );
             } catch (Throwable t) {
                 closeResourcesInternal();
                 appendLog("ОШИБКА Init Engine: " + t.getClass().getSimpleName() + ": " + t.getMessage());
@@ -218,34 +243,59 @@ public class SmokeTestActivity extends AppCompatActivity {
         });
     }
 
+    private void dumpClassSummary(String className) {
+        try {
+            Class<?> clazz = Class.forName(className);
+            List<String> fields = new ArrayList<>();
+            for (Field f : clazz.getDeclaredFields()) {
+                fields.add(f.getType().getSimpleName() + " " + f.getName());
+            }
+            List<String> ctors = new ArrayList<>();
+            for (Constructor<?> c : clazz.getDeclaredConstructors()) {
+                ctors.add(formatParams(c.getParameterTypes()));
+            }
+            List<String> methods = new ArrayList<>();
+            for (Method m : clazz.getDeclaredMethods()) {
+                methods.add(m.getName() + "(" + formatParams(m.getParameterTypes()) + ")");
+            }
+            appendLog(
+                    clazz.getSimpleName()
+                            + " | fields=" + fields
+                            + " | ctors=" + ctors
+                            + " | methods=" + methods
+            );
+        } catch (Throwable t) {
+            appendLog(className + " -> недоступен: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    private String formatParams(Class<?>[] params) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(params[i].getSimpleName());
+        }
+        return sb.toString();
+    }
+
     private void startSmokePrompt() {
         if (!isBusy.compareAndSet(false, true)) {
             appendLog("Операция уже выполняется, дождитесь завершения.");
             return;
         }
-        final Conversation activeConversation = conversation;
-        if (activeConversation == null) {
-            appendLog("ОШИБКА: Conversation не инициализирован. Сначала нажмите Init Engine.");
+        if (conversationRef == null) {
+            appendLog(
+                    "Smoke-запрос \"" + SMOKE_PROMPT
+                            + "\" отложен: сначала привяжите сигнатуры Engine/Conversation из лога javap."
+            );
             isBusy.set(false);
+            runOnUiThread(() -> setControlsEnabled(false));
             return;
         }
-
-        setControlsEnabled(true);
-        appendLog("Отправка smoke-запроса: \"" + SMOKE_PROMPT + "\"");
-
-        workerExecutor.execute(() -> {
-            try {
-                long t0 = SystemClock.elapsedRealtime();
-                Object response = activeConversation.sendMessage(Message.of(SMOKE_PROMPT));
-                long elapsedMs = SystemClock.elapsedRealtime() - t0;
-                appendLog("Ответ (" + elapsedMs + " мс): " + response);
-            } catch (Throwable t) {
-                appendLog("ОШИБКА smoke-теста: " + t.getClass().getSimpleName() + ": " + t.getMessage());
-            } finally {
-                isBusy.set(false);
-                runOnUiThread(() -> setControlsEnabled(false));
-            }
-        });
+        isBusy.set(false);
+        runOnUiThread(() -> setControlsEnabled(false));
     }
 
     private void closeResourcesAsync(boolean updateUi) {
@@ -259,7 +309,7 @@ public class SmokeTestActivity extends AppCompatActivity {
         workerExecutor.execute(() -> {
             try {
                 closeResourcesInternal();
-                appendLog("Ресурсы Conversation и Engine закрыты.");
+                appendLog("Ресурсы закрыты.");
             } catch (Throwable t) {
                 appendLog("ОШИБКА при закрытии ресурсов: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             } finally {
@@ -272,27 +322,27 @@ public class SmokeTestActivity extends AppCompatActivity {
     }
 
     private void closeResourcesInternal() {
-        Conversation conv = conversation;
-        conversation = null;
-        if (conv != null) {
-            try {
-                conv.close();
-            } catch (Throwable ignored) {
-            }
-        }
+        AutoCloseable conv = conversationRef;
+        conversationRef = null;
+        closeQuietly(conv);
 
-        Engine eng = engine;
-        engine = null;
-        if (eng != null) {
-            try {
-                eng.close();
-            } catch (Throwable ignored) {
-            }
+        AutoCloseable eng = engineRef;
+        engineRef = null;
+        closeQuietly(eng);
+    }
+
+    private void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Throwable ignored) {
         }
     }
 
     private void setControlsEnabled(boolean busy) {
-        boolean hasEngine = engine != null && conversation != null;
+        boolean hasEngine = engineRef != null && conversationRef != null;
         binding.btnCheckFile.setEnabled(!busy);
         binding.btnCopyPrivate.setEnabled(!busy);
         binding.btnInitEngine.setEnabled(!busy);
@@ -310,7 +360,15 @@ public class SmokeTestActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        workerExecutor.execute(this::closeResourcesInternal);
+        workerExecutor.execute(() -> {
+            closeResourcesInternal();
+            if (workerExecutor instanceof Closeable) {
+                try {
+                    ((Closeable) workerExecutor).close();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
         workerExecutor.shutdown();
     }
 }
