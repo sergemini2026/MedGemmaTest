@@ -30,6 +30,19 @@ jobs:
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
           ls -la "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
 
+      - name: Inspect LiteRT-LM 0.10.0 API signatures
+        run: |
+          API_JAR=$(find "$HOME/.gradle/caches" -name "litertlm-android-0.10.0-api.jar" 2>/dev/null | head -n 1 || true)
+          echo "API_JAR=${API_JAR:-not_found}"
+          if [ -n "$API_JAR" ]; then
+            javap -cp "$API_JAR" -p \
+              com.google.ai.edge.litertlm.Backend \
+              com.google.ai.edge.litertlm.EngineConfig \
+              com.google.ai.edge.litertlm.Engine \
+              com.google.ai.edge.litertlm.ConversationConfig \
+              com.google.ai.edge.litertlm.Message || true
+          fi
+
       - name: Build Debug APK
         run: |
           if [ -x "./gradlew" ]; then
