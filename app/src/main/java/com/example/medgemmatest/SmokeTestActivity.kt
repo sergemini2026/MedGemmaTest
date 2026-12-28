@@ -5,8 +5,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.example.medgemmatest.databinding.ActivitySmokeTestBinding
 import com.google.ai.edge.litertlm.Backend
@@ -27,6 +27,7 @@ class SmokeTestActivity : AppCompatActivity() {
             "/storage/emulated/0/MedGemmaTest/medgemma-2-e4b-it.litertlm"
         private const val SMOKE_PROMPT = "Reply with one word: OK"
         private const val COPY_BUFFER_BYTES = 1024 * 1024
+        private const val REQUEST_STORAGE_CODE = 1001
     }
 
     private lateinit var binding: ActivitySmokeTestBinding
@@ -38,14 +39,6 @@ class SmokeTestActivity : AppCompatActivity() {
 
     @Volatile
     private var conversation: Conversation? = null
-
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        val granted = result.values.all { it }
-        appendLog("Запрос разрешений завершён: granted=$granted")
-        inspectModelFile()
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,7 +97,25 @@ class SmokeTestActivity : AppCompatActivity() {
             }
         }
         if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
+            ActivityCompat.requestPermissions(
+                this,
+                needed.toTypedArray(),
+                REQUEST_STORAGE_CODE
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_STORAGE_CODE) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            appendLog("Запрос разрешений завершён: granted=$granted")
+            inspectModelFile()
         }
     }
 
@@ -143,7 +154,9 @@ class SmokeTestActivity : AppCompatActivity() {
             try {
                 val srcFile = File(sourcePath)
                 if (!srcFile.exists() || !srcFile.isFile || !srcFile.canRead()) {
-                    appendLog("ОШИБКА копирования: исходный файл недоступен для чтения (canRead=${srcFile.canRead()}).")
+                    appendLog(
+                        "ОШИБКА копирования: исходный файл недоступен для чтения (canRead=${srcFile.canRead()})."
+                    )
                     return@execute
                 }
                 val modelsDir = File(getExternalFilesDir("models"), "").apply {
